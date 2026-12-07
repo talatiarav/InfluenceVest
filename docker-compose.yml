@@ -1,0 +1,117 @@
+# InfluenceVest: full stack.
+#   ./scripts/setup.sh                  create .env with fresh secrets
+#   docker compose up --build           start everything (local chain is on by default via COMPOSE_PROFILES=local)
+#   open http://localhost:8080
+name: influencevest
+
+x-db-url: &db-url postgres://${POSTGRES_USER:-influencevest}:${POSTGRES_PASSWORD:-influencevest}@postgres:5432/${POSTGRES_DB:-influencevest}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-influencevest}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-influencevest}
+      POSTGRES_DB: ${POSTGRES_DB:-influencevest}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-influencevest} -d ${POSTGRES_DB:-influencevest}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    build: ./db
+    environment:
+      DATABASE_URL: *db-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  chain:
+    profiles: ["local"]
+    build: ./chain
+    ports:
+      - "127.0.0.1:8545:8545"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8545',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'eth_chainId',params:[]})}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  oauth:
+    build: ./oauth-flow
+    environment:
+      PORT: 3001
+      DATABASE_URL: *db-url
+      META_APP_ID: ${META_APP_ID:-}
+      META_APP_SECRET: ${META_APP_SECRET:-}
+      REDIRECT_URI: ${REDIRECT_URI:-http://localhost:3001/auth/instagram/callback}
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?run ./scripts/setup.sh to generate secrets}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:?run ./scripts/setup.sh to generate secrets}
+    ports:
+      - "3001:3001"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  pipeline:
+    build: ./brand-pipeline
+    environment:
+      PORT: 3003
+      DATABASE_URL: *db-url
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OAUTH_URL: http://oauth:3001
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:?run ./scripts/setup.sh to generate secrets}
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  facilitator:
+    build: ./contract-facilitator
+    environment:
+      PORT: 3002
+      DATABASE_URL: *db-url
+      CHAIN_ID: ${CHAIN_ID:-31337}
+      RPC_URL: ${RPC_URL:-http://chain:8545}
+      PUBLIC_RPC_URL: ${PUBLIC_RPC_URL:-http://localhost:8545}
+      USDC_ADDRESS: ${USDC_ADDRESS:-}
+      EXPLORER_URL: ${EXPLORER_URL:-}
+      DEPLOYER_PRIVATE_KEY: ${DEPLOYER_PRIVATE_KEY:?run ./scripts/setup.sh to generate secrets}
+      DEV_FAUCET: ${DEV_FAUCET:-true}
+      ACCESS_CODE: ${ACCESS_CODE:-}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:8080}
+      FROM_EMAIL: ${FROM_EMAIL:-noreply@influencevest.local}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-15000}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      chain:
+        condition: service_healthy
+        required: false
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - pipeline
+      - facilitator
+    restart: unless-stopped
+
+volumes:
+  pgdata:

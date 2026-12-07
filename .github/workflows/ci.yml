@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  services:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: iv_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/iv_test
+      TOKEN_ENCRYPTION_KEY: 0000000000000000000000000000000000000000000000000000000000000000
+      INTERNAL_API_KEY: ci-internal-key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: "*/package-lock.json"
+
+      - name: Install
+        run: |
+          for d in db oauth-flow brand-pipeline contract-facilitator chain frontend; do
+            (cd $d && npm ci)
+          done
+
+      - name: Migrate database (run twice to prove idempotency)
+        run: |
+          cd db && node migrate.mjs && node migrate.mjs
+
+      - name: Start local chain
+        run: |
+          cd chain && (npx hardhat node --port 8545 > ../hardhat.log 2>&1 &)
+          for i in $(seq 1 30); do
+            curl -s -X POST -H 'content-type: application/json' \
+              --data '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' http://127.0.0.1:8545 && break
+            sleep 1
+          done
+
+      - name: Typecheck and build
+        run: |
+          for d in oauth-flow brand-pipeline contract-facilitator; do
+            (cd $d && npm run typecheck && npm run build)
+          done
+          (cd frontend && npm run build)
+
+      - name: Test oauth-flow
+        run: cd oauth-flow && npm test
+      - name: Test brand-pipeline
+        run: cd brand-pipeline && npm test
+      - name: Test contract-facilitator
+        run: cd contract-facilitator && npm test
+        env:
+          RPC_URL: http://127.0.0.1:8545
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build images and boot the full stack
+        run: |
+          ./scripts/setup.sh
+          docker compose up --build -d
+          for i in $(seq 1 60); do
+            curl -fs http://localhost:8080/api/deals/health >/dev/null && break
+            sleep 2
+          done
+      - name: Smoke test
+        run: ./scripts/smoke-test.sh http://localhost:8080
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --tail=100

@@ -23,14 +23,14 @@ InfluenceVest solves both sides at once: a structured way for creators to raise 
 
 1. A creator connects their Instagram account. The platform pulls their recent posts and builds a brand profile automatically — content category, aesthetic, audience type, tone, production quality — rather than asking the creator to self-describe (self-reported brand identity is unreliable and hard to compare across creators).
 2. An investor sets their own brand-fit preferences. The platform scores every creator against those preferences (0–100) and surfaces the best matches, adjusted for the creator's actual engagement rate — so a creator with a large but disengaged audience doesn't rank above a smaller, highly engaged one.
-3. Investor and creator agree on terms (principal, return amount, repayment window). The platform deploys a smart contract that escrows the investor's funds, releases them to the creator on acceptance, and enforces repayment on-chain — no handshake, no relying on either side's word.
+3. Investor and creator agree on terms (principal, return amount, repayment window). The platform deploys a smart contract; the investor funds it into escrow from their own wallet, the funds are released to the creator when they accept, and repayment is enforced on-chain — no handshake, no relying on either side's word.
 
 ---
 
 ## Key product decisions
 
-### Removing the wallet barrier, at the cost of platform custody risk
-Requiring investors to have MetaMask and sign their own transactions would filter out most first-time, non-crypto-native investors before they ever fund a deal — exactly the audience this product needs to reach to prove the model works. Instead, the platform's own wallet signs contract deployments. The trade-off is real: the platform now holds a deployer private key and pays gas on investors' behalf. The blast radius is deliberately limited — that wallet only ever holds MATIC for gas, never investor USDC, so a compromised deployer key can't touch user funds directly.
+### Non-custodial by design: the platform deploys, the parties sign
+The platform's backend wallet deploys each escrow contract and pays that gas, so neither party has to touch deployment. Everything involving money is signed by the parties themselves: the investor approves and funds from their own wallet, the creator accepts and repays from theirs, and the contract only ever accepts calls from those two addresses. The trade-off is onboarding friction (both sides need a wallet), accepted deliberately: the platform's key never holds or moves investor USDC, so a compromised deployer key can deploy junk contracts but cannot take user funds. Wallet-free onboarding (embedded wallets or fiat on-ramps) is a roadmap item, not a v1 shortcut.
 
 ### A fixed brand taxonomy, not open-ended AI descriptions
 It would be easy to let the vision model generate rich, free-text descriptions of a creator's brand ("warm minimalist aesthetic with sustainability undertones"). It would also make creators impossible to compare or filter against each other — you can't query or rank free text. Classification instead runs against a fixed taxonomy (15 content categories, 10 aesthetic styles, plus audience type, tone, and production quality), which costs some descriptive richness in exchange for every creator being directly comparable and filterable, which is the actual product requirement: investors need to search and rank, not read prose.
@@ -39,7 +39,7 @@ It would be easy to let the vision model generate rich, free-text descriptions o
 Reels carry real brand signal — speaking tone, edit pace, content structure — that static images miss entirely. Analyzing them properly means frame extraction plus a vision or multimodal model run per frame, which multiplies inference cost well beyond the per-image classification used today. Rather than delay launch to cover every content format, v1 scopes to image posts only, at roughly $0.15 per creator profile build. Video analysis is scoped as a defined next capability (a separate microservice returning the same output schema, so nothing downstream has to change when it ships) rather than an open-ended "someday" — see Roadmap below.
 
 ### Polling the blockchain instead of building event-driven infrastructure
-Real-time event listeners (WebSockets, webhook infrastructure) are the "correct" way to track on-chain state changes, but they're meaningfully more infrastructure to build and operate. At current (testnet, low-volume) scale, polling active contracts every two minutes is simpler to build, easier to debug, and costs nothing in user-facing latency that matters at this stage. This is explicitly a decision to defer infrastructure investment until deal volume justifies it, not a belief that polling is the right long-term architecture.
+Real-time event listeners (WebSockets, webhook infrastructure) are the "correct" way to track on-chain state changes, but they're meaningfully more infrastructure to build and operate. At current (testnet, low-volume) scale, polling active contracts on a short interval (two minutes by default, 15 seconds in the Docker setup) is simpler to build, easier to debug, and costs nothing in user-facing latency that matters at this stage. This is explicitly a decision to defer infrastructure investment until deal volume justifies it, not a belief that polling is the right long-term architecture.
 
 ### One shared type system across every service
 `DealRecord`, `InfluencerRecord`, `PostAnalysis`, and every notification payload are defined once and imported everywhere — the OAuth service, the brand pipeline, the contract facilitator, and the frontend all consume the same types. This isn't just code hygiene: it directly caught a real bug during development, where `DealRecord` was missing its `id` field, which would have silently generated broken `/deals/undefined/fund` URLs in production notification emails. A shared type system turns an entire category of integration bug into a compile-time error instead of a support ticket.
@@ -55,7 +55,7 @@ The metric that matters most in the first phase is **funded-deal conversion rate
 ## Roadmap — what I'd prioritize next, and why
 
 1. **Video (Reels) brand analysis** — the single biggest gap in matching quality today, since a large share of creator content and personality lives in video, not static posts. Scoped already as a drop-in microservice (same output schema as the image pipeline) specifically so this doesn't require touching any downstream consumer.
-2. **Persistent data layer (Postgres)** — see `database/schema.sql` in this repo. Both in-memory stores (`tokenStore.ts`, `facilitator.ts`) were deliberately written with function signatures that don't change when the backing store does, so this is a swap, not a rewrite.
+2. ~~Persistent data layer (Postgres)~~ — **done.** Tokens, OAuth state, creators, deals and the notification log all live in PostgreSQL, with versioned migrations. Deals survive restarts and the poller resumes from the database.
 3. **Event-driven contract monitoring** — replace polling with Alchemy Webhooks once deal volume makes two-minute polling latency a real user-facing problem rather than a theoretical one.
 4. **Smart contract audit** — non-negotiable before any real money touches these contracts; immutability means a bug shipped is a bug permanent. This is sequenced deliberately *after* product-market signal, not before, since an audit is expensive and the contract logic may still change based on what the matching/repayment data shows.
 5. **Public Meta App Review** — unlocks the OAuth flow for creators beyond manually-added testers; a 4–6 week process worth starting early once the core loop (match → deal → repay) is validated with a test cohort.
@@ -63,227 +63,189 @@ The metric that matters most in the first phase is **funded-deal conversion rate
 ---
 ---
 
+---
+
 # Technical Appendix
 
-*(Everything below this line was previously the entire README — kept in full for anyone evaluating the implementation directly.)*
+## Quick start (about 3 minutes, no wallet funds, no API keys)
+
+Prerequisites: Docker with Compose v2, and a browser wallet such as MetaMask.
+
+```bash
+git clone https://github.com/talatiarav/InfluenceVest.git && cd InfluenceVest
+./scripts/setup.sh              # creates .env with freshly generated secrets
+docker compose up --build       # Postgres, migrations, local chain, 3 services, frontend
+open http://localhost:8080
+```
+
+This runs in **local mode**: a bundled Hardhat chain, a free mock USDC token, and a faucet button, so anyone can test the full deal flow with zero real money. Optional extras (an Anthropic key for analysing real accounts, a Meta app for Instagram connect, SMTP for real email) are all off by default and the app works without them.
+
+**Test it end to end with two wallet accounts** (create a second account in MetaMask):
+
+1. Open **My deals**, connect your first account, and click **Get test funds**. Do the same for your second account. Each gets test USDC and gas.
+2. Open **My brand**, save a profile, then **Browse creators**. Creators are ranked by fit score.
+3. Pick a creator. Enter your *second* account's address as the creator wallet, plus names and emails. Click **Deploy contract and fund**. MetaMask offers to add the local network, then asks you to sign an approve and a fund transaction.
+4. Switch MetaMask to the second account: **Accept** (releases the principal to you), then **Repay** in one or several installments.
+5. Switch back to the first account: **Withdraw** once fully repaid. Email notifications for each step print to `docker compose logs facilitator` (or go to real inboxes when SMTP is set).
+
+Handy commands:
+
+```bash
+./scripts/smoke-test.sh                 # end-to-end check of the running stack
+docker compose logs -f facilitator      # see deploys, polling and "emails"
+docker compose down -v                  # wipe the database AND reset the dev chain together
+```
+
+> If you restart only the chain container, its state resets but the database does not. Use `down -v` to reset both.
+
+### Running on a public testnet (Polygon Amoy) instead
+
+Edit the "Public testnet" block in `.env`: remove `COMPOSE_PROFILES=local`, set `CHAIN_ID=80002`, the Amoy RPC and USDC address, `DEV_FAUCET=false`, and a **new** `DEPLOYER_PRIVATE_KEY` funded with test POL. Testers get test USDC from Circle's faucet. Set `ACCESS_CODE` to limit who can create deals on a public instance.
+
+### Running without Docker
+
+```bash
+# Postgres 16 running locally, then:
+export DATABASE_URL=postgres://localhost/influencevest
+(cd db && npm i && node migrate.mjs)
+(cd chain && npm i && npx hardhat node) &           # local chain
+# in separate terminals, for each of oauth-flow, brand-pipeline, contract-facilitator:
+cd <service> && npm i && npm run dev                 # see .env.example for each service's variables
+cd frontend && npm i && npm run dev                  # http://localhost:5173, proxies /api to the services
+```
 
 ## Architecture
 
-Three decoupled TypeScript microservices with distinct responsibilities, coordinated through a shared type system and a React frontend.
-
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        React Frontend                           │
-│          Brand profile setup · Creator browse · Deal flow       │
-└───────────────┬─────────────────────┬───────────────────────────┘
-                │                     │
-                ▼                     ▼
-┌──────────────────────┐   ┌──────────────────────┐
-│    OAuth Service     │   │  Contract Facilitator │
-│      port 3000       │   │      port 4000        │
-│                      │   │                       │
-│  Meta OAuth 2.0 flow │   │  Deploys Solidity     │
-│  Token encryption    │   │  contracts to Polygon │
-│  24h refresh job     │   │  Polls deal state     │
-│                      │   │  Email notifications  │
-└──────────┬───────────┘   └──────────┬────────────┘
-           │                          │
-           ▼                          ▼
-┌──────────────────────┐   ┌──────────────────────┐
-│   Brand Pipeline     │   │  Polygon Amoy         │
-│                      │   │  (testnet)            │
-│  Instagram Graph API │   │                       │
-│  Claude vision API   │   │  InvestmentBase.sol   │
-│  Brand classification│   │  FixedReturnTimeLock  │
-│  Fit scoring 0–100   │   │  .sol                 │
-└──────────────────────┘   └──────────────────────┘
+                  Browser (React + ethers + MetaMask)
+                              |
+                    nginx  :8080   (/api/pipeline, /api/deals)
+              +---------------+----------------+
+              v                                v
+     Brand Pipeline :3003            Contract Facilitator :3002
+     match + creator data            deploy, deal state, poller, email
+              |                                |
+              |  /internal/token               v
+              v                          EVM chain (local / Amoy)
+     OAuth Service :3001                 FixedReturnTimeLock + USDC
+     Meta OAuth, token vault
+              \                                /
+               +-------- PostgreSQL 16 --------+
+                 (migrations in db/migrations)
 ```
 
 ### OAuth Service
-Handles Instagram Business account authentication via Meta's OAuth 2.0 flow. When a creator signs up, they connect their Instagram account. The service exchanges authorization codes for long-lived access tokens, stores them AES-256 encrypted, and runs a 24-hour refresh scheduler to keep tokens alive without requiring creators to re-authenticate.
+Instagram Business OAuth 2.0. Tokens are encrypted with AES-256-GCM (authenticated, so tampering is detected) and stored in Postgres. OAuth `state` values are stored server-side, expire after 10 minutes and are single use (consumed with `DELETE ... RETURNING`, so a replayed callback fails even across multiple instances). A 24-hour job refreshes long-lived tokens. Tokens never leave this service except through `/internal/token/:id`, which requires a shared `INTERNAL_API_KEY` and is not routed through nginx.
 
 ### Brand Pipeline
-The matching engine. Pulls the creator's last 12 image posts from the Instagram Graph API and runs each through Claude's vision model with a structured prompt against a fixed 15-category taxonomy covering content category, aesthetic style, audience type, tone, and production quality. Individual post analyses are aggregated via weighted frequency counting — weighted by per-image confidence scores — into a single brand profile. A 0–100 fit score compares business owner attributes against each creator's derived profile, adjusted by the creator's engagement rate.
+Matching engine and creator store. Claude's vision model classifies each Instagram image against a fixed taxonomy; per-post results are combined by confidence-weighted frequency into a brand profile; a 0 to 100 fit score compares a business profile with each creator (weights: primary category 35, aesthetic 25, audience 20, tone 10, secondary category 10) and is scaled by engagement quality (High 1.0, Average 0.9, Below Average 0.75). The API serves ranked matches from Postgres. Six clearly labelled **demo creators** are seeded so the app is usable without an Instagram app or an Anthropic key; `POST /creators/refresh` analyses a real connected account when `ANTHROPIC_API_KEY` is set.
 
 ### Contract Facilitator
-The transaction layer. When both parties agree on terms, the facilitator deploys a `FixedReturnTimeLock` contract to Polygon using the platform's backend wallet. The contract holds investor USDC in escrow, releases to the creator on acceptance, and enforces repayment. The facilitator polls active contracts every two minutes for state changes and fires typed email notifications on each transition. The blockchain is the source of truth; the platform's database mirrors its state.
+Deploys one escrow contract per deal, mirrors on-chain state into Postgres, and emails each party on each transition. The chain is the source of truth. Design points worth knowing:
 
----
+- **Restart-safe polling.** Open deals are read from the database on every poll, so nothing is lost on restart. If several transitions happen between polls (funded and accepted), each missed step is applied in order.
+- **Exactly-once notifications.** Every transition is a compare-and-set `UPDATE ... WHERE platform_status = $from`, so concurrent pollers or a manual sync cannot send the same email twice.
+- **Serialised deployer wallet.** Deployments queue behind a lock so concurrent requests cannot collide on nonces.
+- **Auditable email.** Every send attempt is recorded in `notification_log` with its status.
 
 ## Smart contract design
 
-Two Solidity contracts compiled at runtime via the bundled `solc` binary.
+`InvestmentBase` (abstract) provides the lifecycle: `fund()`, `accept()`, `reclaim()`. `FixedReturnTimeLock` adds `repay(amount)`, `withdraw()`, `isOverdue()` and `amountOwed()`. USDC moves with `transferFrom`, so the investor must `approve()` first (the UI does both steps).
 
-`InvestmentBase` is an abstract contract implementing the shared lifecycle:
-- `fund()` — investor deposits USDC; requires prior `approve()` call on the USDC token contract
-- `accept()` — creator accepts terms before the acceptance deadline, activating the deal
-- `reclaim()` — investor retrieves funds if the creator never accepts past the deadline
-
-`FixedReturnTimeLock` inherits from the base and adds repayment logic:
-- `repay(uint256 amount)` — creator repays in one or more installments
-- `withdraw()` — investor withdraws once full repayment has landed
-- `isOverdue()` — view function returning whether the lock period has passed without full repayment
-- `amountOwed()` — remaining balance the creator still owes
-
-USDC transfers use `transferFrom` rather than native ETH, which means investors must `approve()` the contract before funding — a two-step wallet interaction the frontend stepper makes explicit.
-
-**Contract status flow:**
 ```
-Draft → Funded → Active → Complete
-                        ↘ Refunded   (investor reclaims after deadline)
+Draft --fund--> Funded --accept--> Active --repay (full)--> Complete --withdraw--> (paid out)
+                  \--reclaim (after acceptance deadline)--> Refunded
 ```
 
----
+**Fixed in this version:** `accept()` previously changed state but never paid the principal to the creator, so funds stayed in escrow. It now transfers the principal to the investee, after the state change (checks-effects-interactions). The integration test asserts the creator's balance increases by exactly the principal.
 
-## Database schema
+`MockUSDC.sol` (6 decimals, owner-mintable) is for local development only and is never used when `USDC_ADDRESS` is set.
 
-`database/schema.sql` contains the full PostgreSQL schema designed to replace the current in-memory `Map` stores in `tokenStore.ts` and `facilitator.ts`. Key tables:
+## Database
 
-| Table | Replaces / backs |
+Schema is defined by forward-only SQL migrations in `db/migrations/`, applied by `db/migrate.mjs` (one transaction per file, advisory lock so concurrent starts are safe, tracked in `schema_migrations`).
+
+| Table | Purpose |
 |---|---|
-| `users`, `investor_profiles`, `creator_profiles` | Base identity for both sides of the marketplace |
-| `instagram_tokens` | `tokenStore.ts`'s in-memory encrypted token Map |
-| `posts`, `post_analyses` | Raw Instagram post pulls and per-post Claude vision output |
-| `taxonomy_values` | The fixed 15-category / 10-aesthetic-type taxonomy, as data rather than hardcoded strings |
-| `brand_profiles` | The weighted-frequency aggregated brand profile per creator |
-| `fit_scores` | Cached investor–creator 0–100 match scores |
-| `deals`, `repayments` | `facilitator.ts`'s in-memory deal Map, plus installment-level repayment tracking the current Map doesn't capture |
-| `notifications` | A durable log of every typed email notification fired, for debugging and audit |
+| `instagram_tokens` | AES-256-GCM encrypted long-lived tokens and expiry |
+| `oauth_states` | Single-use CSRF state for the OAuth flow |
+| `creators` | Analysed creator profiles (JSONB), demo flag, optional wallet |
+| `deals` | Full deal record, platform status, repaid amount, overdue flag, chain id |
+| `notification_log` | Every email attempt and its outcome |
+| `app_config` | Small key/value store (deployed MockUSDC address, faucet cooldowns) |
 
-See the file itself for full column definitions, constraints, and indexing rationale.
+`docs/schema-target.sql` keeps the original, larger 15-table design (users, posts, fit-score cache, repayments) as the target for later work. It is not what runs.
 
----
+## API reference
+
+Through nginx (`:8080`) or direct on each service's port.
+
+| Service | Endpoint | Notes |
+|---|---|---|
+| pipeline | `GET /creators`, `GET /taxonomy` | |
+| pipeline | `POST /match` | body `{ business: {...} }`, returns creators ranked by fit |
+| pipeline | `POST /creators/refresh` | `{ influencerId }`; 503 unless `ANTHROPIC_API_KEY` is set |
+| facilitator | `GET /config` | chain, USDC address, contract ABI for the browser |
+| facilitator | `POST /deals` | deploy a deal contract (needs `x-access-code` if `ACCESS_CODE` is set) |
+| facilitator | `GET /deals?address=&status=`, `GET /deals/:id`, `GET /deals/:id/state` | `state` reads live from the chain |
+| facilitator | `POST /deals/:id/sync` | reconcile with the chain now |
+| facilitator | `POST /dev/faucet` | mint test USDC and gas; only exists when `DEV_FAUCET=true` |
+| oauth | `GET /auth/instagram/connect`, `/callback`, `/status`; `POST /disconnect` | demo UI at `:3001/` |
+
+All services expose `GET /health` (checks the database, and the chain for the facilitator).
+
+## Testing
+
+```bash
+cd oauth-flow && npm test            # 12 tests: encryption, tamper detection, expiry, state, auth, XSS
+cd brand-pipeline && npm test        # 9 tests: aggregation, scoring weights, engagement scaling, API
+cd contract-facilitator && npm test  # 8 tests: deploy -> fund -> accept -> repay -> withdraw against a real chain
+```
+
+The tests use a real Postgres and a real EVM node (no mocks for either). CI (`.github/workflows/ci.yml`) runs migrations twice to prove idempotency, typechecks and builds every service, runs all tests, then builds the Docker images, boots the whole stack and runs the smoke test.
+
+## Security notes
+
+- Instagram tokens encrypted at rest with authenticated encryption; key from the environment.
+- Single-use, expiring OAuth state; helmet and rate limiting on every service; strict input validation (zod) on every write endpoint.
+- Service-to-service token access guarded by a shared secret with timing-safe comparison, and not exposed through the public proxy.
+- The deployer key can only deploy contracts and mint on the dev chain; it never custodies investor USDC.
+- `DEPLOYER_PRIVATE_KEY` in `.env.example` is Hardhat's public test key and is valid only for the local chain. Never reuse it anywhere real.
+
+## Known limitations (honest list)
+
+- **No user accounts.** Identity is the wallet address; emails are typed in per deal. Fine for a test cohort, not for production.
+- **The creator wallet is entered by the investor.** There is no flow yet where a creator proves ownership of a wallet and links it to their Instagram identity.
+- **Instagram connect needs your own Meta app** (and App Review for non-testers). Without it, the six demo creators are used.
+- **The Docker setup is validated by CI and by running the compiled services together, but the images themselves were not built in the environment where this version was prepared.** If `docker compose up --build` fails on your machine, the CI log and `docker compose logs` will point to the cause quickly.
+- **Contracts are unaudited.** Do not point this at mainnet.
+- **Image posts only.** Video analysis is on the roadmap.
+- **The optional ML path** (`brand-pipeline/src/ml/`, TensorFlow/Keras training with a TensorFlow.js conversion and `mlInference.ts`) is experimental and is **not** part of the build or the running service. Matching uses the Claude vision path.
 
 ## Tech stack
 
-| Layer                | Technology                                 |
-| -------------------- | ------------------------------------------ |
-| Frontend             | React 18, TypeScript 5, ethers.js 6        |
-| OAuth service        | Node.js, Express, TypeScript, crypto-js    |
-| Brand pipeline       | Node.js, TypeScript, Claude API (vision)   |
-| Contract facilitator | Node.js, Express, TypeScript, ethers.js    |
-| Smart contracts      | Solidity 0.8.24, solc (bundled)            |
-| Blockchain           | Polygon Amoy testnet → Polygon mainnet     |
-| Stablecoin           | USDC (ERC-20, Circle)                      |
-| Instagram data       | Instagram Graph API, Meta OAuth 2.0        |
-| Email                | nodemailer (Ethereal in dev, SMTP in prod) |
-| Database             | PostgreSQL (schema in `database/schema.sql`) |
-| Containerisation     | Docker Compose                             |
-
----
+| Layer | Technology |
+|---|---|
+| Frontend | React 18, TypeScript 5, Vite, ethers.js 6, nginx |
+| Services | Node.js 22, Express, TypeScript, zod, helmet |
+| Database | PostgreSQL 16, `pg`, SQL migrations |
+| AI | Claude vision API (fixed-taxonomy classification) |
+| Contracts | Solidity 0.8.24, compiled at runtime with `solc`; local Hardhat chain |
+| Chain | Local Hardhat, Polygon Amoy testnet; USDC (ERC-20) |
+| Infra | Docker Compose, GitHub Actions |
+| Tests | `node:test` + `tsx`, real Postgres and EVM node |
 
 ## Project structure
 
 ```
-influencevest/
-├── database/
-│   └── schema.sql        # PostgreSQL schema (see Database schema above)
-│
-├── oauth-flow/
-│   ├── src/
-│   │   ├── types.ts          # Shared type definitions
-│   │   ├── tokenStore.ts     # Encrypted token storage
-│   │   ├── oauthHandler.ts   # Four-step OAuth flow
-│   │   └── server.ts         # Express routes
-│   └── tsconfig.json
-│
-├── brand-pipeline/
-│   ├── src/
-│   │   ├── types.ts          # Shared type definitions
-│   │   ├── instagramClient.ts # Graph API calls
-│   │   ├── brandAnalyzer.ts  # Vision classification + scoring
-│   │   └── pipeline.ts       # Orchestrator
-│   └── tsconfig.json
-│
-├── contract-facilitator/
-│   ├── src/
-│   │   ├── types.ts          # Shared type definitions
-│   │   ├── contracts/
-│   │   │   ├── InvestmentBase.sol
-│   │   │   └── FixedReturnTimeLock.sol
-│   │   ├── compiler.ts       # Runtime Solidity compilation
-│   │   ├── chain.ts          # ethers.js provider + wallet
-│   │   ├── notifications.ts  # Typed email templates
-│   │   ├── facilitator.ts    # Deploy, poll, notify
-│   │   └── server.ts         # REST API
-│   └── tsconfig.json
-│
-├── frontend/
-│   └── src/
-│       └── App.tsx           # React SPA — profile, browse, deal flow
-│
-└── docker-compose.yml
+InfluenceVest/
+  db/                    migrations + runner
+  oauth-flow/            Instagram OAuth service and token vault
+  brand-pipeline/        matching API, creator store, Claude analysis, (experimental) ml/
+  contract-facilitator/  deal API, contract deployment, poller, email, Solidity sources
+  chain/                 local Hardhat dev chain
+  frontend/              Vite + React app, nginx config
+  scripts/               setup.sh, smoke-test.sh
+  docs/                  target schema for future work
+  docker-compose.yml  .env.example  .github/workflows/ci.yml
 ```
-
----
-
-## Local setup
-
-**Prerequisites:** Node.js 18+, Docker, a Meta developer account, an Alchemy account (Polygon Amoy), an Anthropic API key, a PostgreSQL instance, and a fresh Ethereum wallet funded with test MATIC.
-
-```
-# Clone and install dependencies
-git clone <repo>
-
-cd oauth-flow && npm install
-cd ../brand-pipeline && npm install
-cd ../contract-facilitator && npm install
-cd ../frontend && npm install
-
-# Set up the database
-psql -U <user> -d <database> -f database/schema.sql
-
-# Configure environment variables
-cp oauth-flow/.env.example oauth-flow/.env
-cp brand-pipeline/.env.example brand-pipeline/.env
-cp contract-facilitator/.env.example contract-facilitator/.env
-# Fill in each .env file — see comments in each file for where to get each value,
-# including DATABASE_URL for the Postgres instance you just set up
-
-# Type-check all services
-cd oauth-flow && npx tsc --noEmit
-cd ../brand-pipeline && npx tsc --noEmit
-cd ../contract-facilitator && npx tsc --noEmit
-
-# Run all services via Docker Compose
-docker-compose up
-
-# Or run individually in development mode
-cd oauth-flow && npx ts-node src/server.ts          # port 3000
-cd brand-pipeline && npx ts-node src/pipeline.ts    # runs once with INSTAGRAM_ACCESS_TOKEN
-cd contract-facilitator && npx ts-node src/server.ts # port 4000
-```
-
-**Testing the contract facilitator:**
-
-```
-curl -X POST http://localhost:4000/deals \
-  -H "Content-Type: application/json" \
-  -d '{
-    "dealId": "deal_001",
-    "investorAddress": "0xYourInvestorAddress",
-    "investeeAddress": "0xYourCreatorAddress",
-    "principalUSDC": 1000,
-    "returnAmountUSDC": 1100,
-    "lockDays": 90,
-    "acceptanceDays": 7,
-    "investorEmail": "investor@example.com",
-    "influencerEmail": "creator@example.com",
-    "influencerUsername": "testcreator",
-    "investorName": "Test Investor"
-  }'
-```
-
-The response includes the deployed contract address and a Polygonscan explorer link.
-
----
-
-## Generating a deployer wallet
-
-```
-node -e "const {ethers} = require('ethers'); const w = ethers.Wallet.createRandom(); console.log('Address:', w.address); console.log('Private key:', w.privateKey)"
-```
-
-Fund the address with test MATIC from [faucet.polygon.technology](https://faucet.polygon.technology) (select Amoy network). Fund a second wallet with test USDC from [faucet.circle.com](https://faucet.circle.com).
-
-The deployer wallet signs contract deployments and pays gas only. It never holds investor USDC.

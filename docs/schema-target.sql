@@ -1,3 +1,6 @@
+-- NOTE: This is the longer-term TARGET schema (richer than what the services use today).
+-- The schema the running services actually use is db/migrations/001_init.sql.
+
 -- ============================================================================
 -- InfluenceVest — PostgreSQL schema
 -- ============================================================================
