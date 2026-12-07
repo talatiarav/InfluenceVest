@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+*.log
+.DS_Store
+# Python ML artefacts
+__pycache__/
+*.pyc
+brand-pipeline/src/ml/data/
+brand-pipeline/src/ml/models/

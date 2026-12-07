@@ -1,7 +1,7 @@
 // compiler.ts
-// Compiles Solidity contracts at runtime using the bundled solc binary.
+// Compiles every Solidity file in src/contracts with the bundled solc (pure JS, no downloads).
 // Output is cached after first compilation — repeated deploys reuse it.
-// In production: pre-compile and commit artifacts to the repo.
+// Contracts are resolved relative to this file, so it works from ts (src/) and dist/ alike.
 
 import fs from "fs";
 import path from "path";
@@ -10,23 +10,27 @@ const solc = require("solc") as {
   compile: (input: string, options: { import: (path: string) => { contents?: string; error?: string } }) => string;
 };
 
-interface ContractArtifact {
+export interface ContractArtifact {
   abi: unknown[];
   bytecode: string;
 }
 
-interface CompiledArtifacts {
+export interface CompiledArtifacts {
   InvestmentBase: ContractArtifact;
   FixedReturnTimeLock: ContractArtifact;
+  MockUSDC: ContractArtifact;
 }
 
 let cachedArtifacts: CompiledArtifacts | null = null;
 
+function contractsDir(): string {
+  // src/compiler.ts -> ../src/contracts ; dist/compiler.js -> ../src/contracts (shipped alongside dist)
+  return path.join(__dirname, "..", "src", "contracts");
+}
+
 function findImports(importPath: string): { contents?: string; error?: string } {
-  const localPath = path.join(__dirname, "..", "src", "contracts", importPath);
-  if (fs.existsSync(localPath)) {
-    return { contents: fs.readFileSync(localPath, "utf8") };
-  }
+  const localPath = path.join(contractsDir(), importPath);
+  if (fs.existsSync(localPath)) return { contents: fs.readFileSync(localPath, "utf8") };
   return { error: `File not found: ${importPath}` };
 }
 
@@ -35,16 +39,11 @@ export function compileContracts(): CompiledArtifacts {
 
   console.log("Compiling contracts...");
 
-  const contractsDir = path.join(__dirname, "..", "src", "contracts");
-
-  const sources = {
-    "InvestmentBase.sol": {
-      content: fs.readFileSync(path.join(contractsDir, "InvestmentBase.sol"), "utf8"),
-    },
-    "FixedReturnTimeLock.sol": {
-      content: fs.readFileSync(path.join(contractsDir, "FixedReturnTimeLock.sol"), "utf8"),
-    },
-  };
+  const dir = contractsDir();
+  const sources: Record<string, { content: string }> = {};
+  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".sol"))) {
+    sources[file] = { content: fs.readFileSync(path.join(dir, file), "utf8") };
+  }
 
   const input = {
     language: "Solidity",
@@ -57,10 +56,7 @@ export function compileContracts(): CompiledArtifacts {
 
   interface SolcOutput {
     errors?: Array<{ severity: string; formattedMessage: string; message: string }>;
-    contracts?: Record<string, Record<string, {
-      abi: unknown[];
-      evm: { bytecode: { object: string } };
-    }>>;
+    contracts?: Record<string, Record<string, { abi: unknown[]; evm: { bytecode: { object: string } } }>>;
   }
 
   const output = JSON.parse(solc.compile(JSON.stringify(input), { import: findImports })) as SolcOutput;
@@ -77,17 +73,18 @@ export function compileContracts(): CompiledArtifacts {
 
   if (!output.contracts) throw new Error("No contracts in compilation output");
 
-  cachedArtifacts = {
-    InvestmentBase: {
-      abi: output.contracts["InvestmentBase.sol"]["InvestmentBase"].abi,
-      bytecode: "0x" + output.contracts["InvestmentBase.sol"]["InvestmentBase"].evm.bytecode.object,
-    },
-    FixedReturnTimeLock: {
-      abi: output.contracts["FixedReturnTimeLock.sol"]["FixedReturnTimeLock"].abi,
-      bytecode: "0x" + output.contracts["FixedReturnTimeLock.sol"]["FixedReturnTimeLock"].evm.bytecode.object,
-    },
+  const pick = (file: string, name: string): ContractArtifact => {
+    const c = output.contracts?.[file]?.[name];
+    if (!c) throw new Error(`Contract ${name} missing from compilation output`);
+    return { abi: c.abi, bytecode: "0x" + c.evm.bytecode.object };
   };
 
-  console.log("✅ Contracts compiled successfully");
+  cachedArtifacts = {
+    InvestmentBase: pick("InvestmentBase.sol", "InvestmentBase"),
+    FixedReturnTimeLock: pick("FixedReturnTimeLock.sol", "FixedReturnTimeLock"),
+    MockUSDC: pick("MockUSDC.sol", "MockUSDC"),
+  };
+
+  console.log("Contracts compiled successfully");
   return cachedArtifacts;
 }

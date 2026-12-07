@@ -66,11 +66,15 @@ abstract contract InvestmentBase {
     }
 
     /// @notice Investee accepts terms before acceptanceDeadline.
+    ///         Acceptance releases the escrowed principal to the investee.
     function accept() external onlyInvestee atStatus(Status.Funded) {
         if (block.timestamp > acceptanceDeadline) revert DeadlinePassed();
         status = Status.Active;
         emit Accepted(block.timestamp);
         _onAccept();
+        // Effects are done before the external call (checks-effects-interactions).
+        bool ok = usdc.transfer(investee, principal);
+        require(ok, "USDC transfer failed");
     }
 
     /// @notice Investor reclaims principal if investee never accepted after deadline.
