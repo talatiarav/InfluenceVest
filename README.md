@@ -221,6 +221,7 @@ The tests use a real Postgres and a real EVM node (no mocks for either). CI (`.g
 - **Contracts are unaudited.** Do not point this at mainnet.
 - **Image posts only.** Video analysis is on the roadmap.
 - **The optional ML path** (`brand-pipeline/src/ml/`, TensorFlow/Keras training with a TensorFlow.js conversion and `mlInference.ts`) is experimental and is **not** part of the build or the running service. Matching uses the Claude vision path.
+- **PyTorch image analysis (no API key).** `brand-pipeline/src/ml/` also has a PyTorch path: `3_train_model_torch.py` trains a MobileNetV3 multi-task classifier (same taxonomy and data files as the TF path; `--demo` runs on synthetic data) and `6_predict_torch.py --image <path-or-url>` prints a `PostAnalysis`-shaped JSON per image. Install with `pip install -r brand-pipeline/src/ml/requirements-torch.txt`. Pretrained ImageNet weights download from `download.pytorch.org` on first use (falls back to random init if unreachable). Like the TF path, it is experimental and not wired into the running service.
 
 ## Tech stack
 
